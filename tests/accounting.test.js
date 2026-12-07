@@ -30,6 +30,7 @@ test('statements include manual income, costs and retained earnings', () => {
   const bs = math.balanceSheet(entries);
   assert.equal(bs.assets.totalAssets, 70);
   assert.equal(bs.equity.retainedEarnings, 70);
+
   assert.equal(bs.isBalanced, true);
 });
 

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect, authorize } = require('../middleware/auth');
+const { importProducts } = require('../controllers/productImportController');
 const {
   createProduct,
   getProducts,
@@ -23,6 +24,8 @@ const {
 router.route('/')
   .get(protect, getProducts)
   .post(protect, authorize(), createProduct);
+
+router.post('/bulk-import', protect, authorize(), importProducts);
 
 // Get, Update, Delete single product
 router.route('/:id')

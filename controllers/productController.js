@@ -1,4 +1,5 @@
 const Product = require('../models/Product');
+const getStockOverview = require('../utils/stockOverview');
 
 // ============================================
 // CREATE PRODUCT
@@ -34,6 +35,7 @@ exports.createProduct = async (req, res) => {
       documentUrls = media.documents.filter(doc => doc && typeof doc === 'string');
     }
 
+    const taxRate = parseFloat(pricing?.taxRate);
     const productData = {
       name: basicInfo.name.trim(),
       sku: sku,
@@ -49,7 +51,7 @@ exports.createProduct = async (req, res) => {
         mrp: parseFloat(pricing?.mrp) || 0,
         sellingPrice: parseFloat(pricing?.sellingPrice) || 0,
         costPrice: parseFloat(pricing?.costPrice) || 0,
-        taxRate: parseFloat(pricing?.taxRate) || 18,
+        taxRate: Number.isNaN(taxRate) ? 18 : taxRate,
         discount: parseFloat(pricing?.discount) || 0,
         currency: pricing?.currency || 'INR'
       },
@@ -119,7 +121,7 @@ exports.getProducts = async (req, res) => {
     const products = await Product.find(query)
       .populate('createdBy', 'name email')
       .populate('supplier', 'name phone')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(parseInt(limit));
 
@@ -129,10 +131,14 @@ exports.getProducts = async (req, res) => {
     const activeProducts = await Product.countDocuments({ status: 'active' });
     const lowStock = await Product.countDocuments({ status: 'low_stock' });
     const critical = await Product.countDocuments({ status: 'critical' });
+    const stockOverview = req.query.stockOverview === 'true'
+      ? await getStockOverview(products)
+      : undefined;
 
     res.json({
       success: true,
       data: products,
+      stockOverview,
       stats: {
         total: totalProducts,
         active: activeProducts,
