@@ -89,27 +89,33 @@ test('vendor price list and purchase do not register or require batches', async 
 test('100 + 50 receipts retain separate batches, quantities, payments and journals', async () => {
   const { product, po } = await setup();
   const first = input(po, 100, 'BATCH-001', 0, { initialPayment: { amount: 5600, method: 'bank' } });
-  let grn = await ok(receipt.createGRN, first);
+  const firstGRN = await ok(receipt.createGRN, first);
   let order = await PurchaseOrder.findById(po._id);
   assert.equal(order.items[0].remainingQty, 50);
   assert.equal(order.status, 'partially_received');
   await ok(receipt.createGRN, first); // Network retry must not add the same receipt again.
   assert.equal((await Product.findById(product._id)).stock, 100);
-  grn = await ok(receipt.createGRN, input(po, 50, 'BATCH-002', 100));
+  assert.equal((await call(receipt.createGRN, input(po, 51, 'EXCESS', 100))).status, 400);
+  const grn = await ok(receipt.createGRN, input(po, 50, 'BATCH-002', 100));
   const stock = await Product.findById(product._id);
   assert.equal(stock.stock, 150);
   assert.deepEqual(stock.batches.map(b => [b.batchNumber, b.quantity]), [['BATCH-001', 100], ['BATCH-002', 50]]);
-  assert.equal(grn.items.length, 2);
-  assert.ok(stock.batches.every(b => String(b.sourceGRN) === String(grn._id) && String(b.purchaseOrder) === String(po._id)));
+  assert.equal(grn.items.length, 1);
+  assert.deepEqual(stock.batches.map(batch => String(batch.sourceGRN)), [String(firstGRN._id), String(grn._id)]);
+  assert.ok(stock.batches.every(batch => String(batch.purchaseOrder) === String(po._id)));
   order = await PurchaseOrder.findById(po._id);
   assert.equal(order.items[0].receivedQty, 150);
   assert.equal(order.items[0].remainingQty, 0);
   assert.equal(order.status, 'delivered');
-  const invoice = await ConsolidatedInvoice.findOne({ purchaseOrder: po._id });
-  assert.equal(await ConsolidatedInvoice.countDocuments({ purchaseOrder: po._id }), 1, 'Paid first receipt must reuse its invoice');
-  assert.equal(invoice.items.length, 2);
-  assert.equal(invoice.grandTotal, 8400);
+  const invoice = await ConsolidatedInvoice.findById(firstGRN.invoiceId);
+  const secondInvoice = await ConsolidatedInvoice.findById(grn.invoiceId);
+  assert.equal(await ConsolidatedInvoice.countDocuments({ purchaseOrder: po._id }), 2);
+  assert.notEqual(invoice.invoiceNumber, secondInvoice.invoiceNumber);
+  assert.equal(invoice.items.length, 1);
+  assert.equal(invoice.grandTotal, 5600);
   assert.equal(invoice.paidAmount, 5600);
+  assert.equal(secondInvoice.grandTotal, 2800);
+  assert.equal(secondInvoice.paidAmount, 0);
   const count = await checkBalance(invoice._id);
   await syncAllAutomatedJournals();
   assert.equal(await checkBalance(invoice._id), count, 'Journal sync is idempotent');
@@ -118,7 +124,7 @@ test('100 + 50 receipts retain separate batches, quantities, payments and journa
 test('batch-only edits and repeated edits affect only the linked stock lot', async () => {
   const { product, po } = await setup();
   let grn = await ok(receipt.createGRN, input(po, 100, 'SAME-BATCH'));
-  grn = await ok(receipt.createGRN, input(po, 50, 'SAME-BATCH', 100));
+  await ok(receipt.createGRN, input(po, 50, 'SAME-BATCH', 100));
   const edit = { items: [{ _id: grn.items[0]._id, receivedQty: 80, batchNumber: 'CORRECTED' }] };
   grn = await ok(receipt.updateGRN, edit, { id: grn._id });
   await ok(receipt.updateGRN, edit, { id: grn._id });
@@ -415,24 +421,25 @@ test('returning non-batch goods and later receiving or paying preserves return c
   await ok(receipt.addConsolidatedPayment, { amount: 1000, method: 'bank' }, { invoiceId: invoice._id });
   invoice = await ConsolidatedInvoice.findById(invoice._id);
   assert.equal(invoice.returnCredit, 560);
-  assert.equal(invoice.remainingAmount, 4040);
+  assert.equal(invoice.remainingAmount, 1240);
   assert.equal((await Product.findById(product._id)).stock, 90);
 });
 test('same batch number on different receipts keeps purchase return lots separate', async () => {
   const { product, po } = await setup(100);
   const grn = await ok(receipt.createGRN, input(po, 50, 'SAME-RET'));
-  await ok(receipt.createGRN, input(po, 50, 'SAME-RET', 50));
+  const second = await ok(receipt.createGRN, input(po, 50, 'SAME-RET', 50));
   const invoice = await ConsolidatedInvoice.findById(grn.consolidatedInvoiceId);
   await ok(returns.createPurchaseReturn, returnInput(invoice, 20));
   const stock = await Product.findById(product._id);
   assert.equal(stock.batches.id(invoice.items[0].stockBatchId).quantity, 30);
-  assert.equal(stock.batches.id(invoice.items[1].stockBatchId).quantity, 50);
+  assert.equal(stock.batches.id(second.items[0].stockBatchId).quantity, 50);
 });
 
 test('return rolls back earlier stock deductions when another line lacks shared non-batch stock', async () => {
   const { product, po } = await setup(150, 'non-batch');
-  const grn = await ok(receipt.createGRN, input(po, 100, 'N/A'));
-  await ok(receipt.createGRN, input(po, 50, 'N/A', 100));
+  const delivery = input(po, 100, 'N/A');
+  delivery.items.push({ ...delivery.items[0], receivedQty: 50 });
+  const grn = await ok(receipt.createGRN, delivery);
   const invoice = await ConsolidatedInvoice.findById(grn.consolidatedInvoiceId);
   const stock = await Product.findById(product._id); stock.stock = 80; await stock.save();
   const body = returnInput(invoice, 60, { items: [{ invoiceItemId: invoice.items[0]._id, quantity: 60 }, { invoiceItemId: invoice.items[1]._id, quantity: 40 }] });
@@ -585,7 +592,6 @@ for (const sold of [false, true]) test(`orphan GRN recovery includes deleted ret
   const invoice = await ConsolidatedInvoice.findById(grn.consolidatedInvoiceId);
   const returned = await ok(returns.createPurchaseReturn, returnInput(invoice, 4));
   await ok(returns.receiveReplacement, { items: [{ itemId: returned.items[0]._id, quantity: 4, batchNumber: 'ORPHAN-REPLACEMENT', mrp: 80 }] }, { id: returned._id });
-  await ok(receipt.createGRN, input(po, 1, 'ORPHAN', 9));
   // Simulate historical document-only deletion, keeping receipt-owned movements.
   await ConsolidatedInvoice.deleteOne({ _id: invoice._id });
   await PurchaseReturn.deleteOne({ _id: returned._id });

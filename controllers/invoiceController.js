@@ -141,13 +141,26 @@ exports.updateInvoiceItems = async (req, res) => {
     }
 
 
-    let proformaItems = [];
     if (invoice.leadId && invoice.proformaNumber) {
       const lead = await Lead.findById(invoice.leadId);
-      if (lead) {
-        const pf = (lead.proformas || []).find(p => p.number === invoice.proformaNumber) || 
-                   (lead.proforma?.number === invoice.proformaNumber ? lead.proforma : null);
-        if (pf && pf.items) proformaItems = pf.items;
+      const proforma = lead?.proformas?.find(p => p.number === invoice.proformaNumber && p.isLatest !== false) ||
+        (lead?.proforma?.number === invoice.proformaNumber ? lead.proforma : null);
+      if (!proforma) return res.status(409).json({ success: false, message: 'The linked proforma could not be found.' });
+
+      // Serialize changes to the shared quantity with conversion's write to this lead.
+      await Lead.updateOne({ _id: lead._id }, { $inc: { __v: 1 } });
+      const siblings = await Invoice.find({ leadId: lead._id, proformaNumber: invoice.proformaNumber, _id: { $ne: invoice._id } }).select('items').lean();
+      const { remainingQuantities, validateQuantities } = require('../utils/proformaInvoiceQuantities');
+      for (const item of newItems) {
+        if (item.freight || item.productId) continue;
+        const name = item.description || item.productName;
+        const original = proforma.items.find(row => row.productName === name);
+        if (original) item.productId = original.productId;
+      }
+      try {
+        validateQuantities(newItems, remainingQuantities(proforma, siblings));
+      } catch (error) {
+        return res.status(400).json({ success: false, message: error.message });
       }
     }
 
@@ -164,20 +177,6 @@ exports.updateInvoiceItems = async (req, res) => {
       const oldQty = oldItem ? Number(oldItem.quantity) || 0 : 0;
       const targetQty = Number(newItem.quantity) || 0;
       const diff = targetQty - oldQty; // e.g. 2 - 1 = +1 extra required
-
-      // 1. Proforma max limit check
-      const originalPfItem = proformaItems.find(pi => 
-        (pi.productName || pi.description || '').trim().toLowerCase() === cleanItemName
-      );
-      if (originalPfItem) {
-        const maxPfQty = Number(originalPfItem.quantity) || 0;
-        if (targetQty > maxPfQty) {
-          return res.status(400).json({
-            success: false,
-            message: `⚠️ Quantity for "${newItem.description}" cannot exceed proforma limit (${maxPfQty}).`
-          });
-        }
-      }
 
       // 2. Stock check across all matching batch lots
       if (diff !== 0) {
@@ -285,6 +284,8 @@ exports.updateInvoiceItems = async (req, res) => {
       }
 
       return {
+        productId: item.productId,
+        stockBatchId: item.stockBatchId,
         description: item.description || item.productName || 'Product',
         quantity: qty,
         rate,
@@ -342,6 +343,9 @@ exports.createInvoice = async (req, res) => {
   try {
     const invoiceData = req.body;
     invoiceData.createdBy = req.user?.id;
+    if (invoiceData.proformaNumber) {
+      return res.status(400).json({ success: false, message: 'Use Convert Proforma to Invoice for linked invoices.' });
+    }
 
     if (!invoiceData.customer || !invoiceData.customer.name) {
       return res.status(400).json({

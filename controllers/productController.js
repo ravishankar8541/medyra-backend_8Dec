@@ -216,11 +216,12 @@ exports.updateProduct = async (req, res) => {
       });
       
       if (updateData.pricing) {
+        const taxRate = parseFloat(updateData.pricing.taxRate);
         product.pricing = {
           mrp: parseFloat(updateData.pricing.mrp) || product.pricing.mrp,
           sellingPrice: parseFloat(updateData.pricing.sellingPrice) || product.pricing.sellingPrice,
           costPrice: parseFloat(updateData.pricing.costPrice) || product.pricing.costPrice,
-          taxRate: parseFloat(updateData.pricing.taxRate) || product.pricing.taxRate,
+          taxRate: Number.isFinite(taxRate) ? taxRate : product.pricing.taxRate,
           discount: parseFloat(updateData.pricing.discount) || product.pricing.discount,
           currency: updateData.pricing.currency || product.pricing.currency
         };

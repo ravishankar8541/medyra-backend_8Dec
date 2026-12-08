@@ -270,7 +270,11 @@ exports.getPurchaseOrders = async (req, res) => {
     if (status && status !== 'all') query.status = { $in: status.split(',').map(s => s.trim()) };
     if (search) query.$or = [{ poNumber: { $regex: search, $options: 'i' } }, { supplier: { $regex: search, $options: 'i' } }];
 
-    const orders = await PurchaseOrder.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(parseInt(limit));
+    const ordersQuery = PurchaseOrder.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(parseInt(limit));
+    if (req.query.supplierBilling === 'true') {
+      ordersQuery.populate('supplierId', 'companyName contactPerson email phone address gstNumber ntfnNumber');
+    }
+    const orders = await ordersQuery;
     const total = await PurchaseOrder.countDocuments(query);
     const pending = await PurchaseOrder.countDocuments({ status: 'pending' });
     const shipped = await PurchaseOrder.countDocuments({ status: 'shipped' });

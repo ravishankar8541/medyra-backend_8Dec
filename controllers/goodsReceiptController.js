@@ -1,3 +1,4 @@
+const escapeBillingHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 // controllers/goodsReceiptController.js
 const mongoose = require('mongoose');
 const purchaseInvoiceLogo = require('../utils/documentLogo');
@@ -396,6 +397,7 @@ exports.getPublicInvoiceView = async (req, res) => {
           <p style="font-weight:800;font-size:11px;margin-top:6px;">Invoice (PI): <span style="font-family:monospace;">${invNo}</span></p>
           <p style="font-weight:700;font-size:11px;margin-top:2px;">Date: ${formatDate(invoice.invoiceDate)}</p>
           <p style="font-weight:700;font-size:11px;margin-top:2px;">PO Ref: <span style="font-family:monospace;">${invoice.poNumber || '—'}</span></p>
+          ${invoice.supplierBillNumber ? `<p><strong>Supplier Bill No.:</strong> ${escapeBillingHtml(invoice.supplierBillNumber)}</p>` : ''}
           <p style="font-weight:700;font-size:11px;margin-top:2px;">Due Date: ${formatDate(invoice.dueDate)}</p>
         </td>
       </tr>
@@ -407,13 +409,15 @@ exports.getPublicInvoiceView = async (req, res) => {
       <div class="section-title">VENDOR DETAILS</div>
       <div style="font-size:11px;margin-top:4px;">
         <h4 style="font-size:13px;font-weight:900;color:#000;">${invoice.supplierName || 'N/A'}</h4>
-        <p style="color:#1e293b;max-width:500px;line-height:1.2;margin:2px 0 6px 0;">${invoice.supplierAddress || 'N/A'}</p>
-        <p><strong>GSTIN / TAX ID:</strong> ${invoice.supplierGST || 'N/A'}</p>
-        <p><strong>Contact:</strong> ${invoice.supplierContact || 'N/A'}</p>
-        <p><strong>Email:</strong> ${invoice.supplierEmail || 'N/A'}</p>
+        <p style="color:#1e293b;max-width:500px;line-height:1.2;margin:2px 0 6px 0;">${escapeBillingHtml(invoice.supplierAddress || 'N/A')}</p>
+        <p><strong>GSTIN / TAX ID:</strong> ${escapeBillingHtml(invoice.supplierGST || 'N/A')}</p>
+        ${invoice.supplierContactPerson ? `<p><strong>Contact person:</strong> ${escapeBillingHtml(invoice.supplierContactPerson)}</p>` : ''}
+        <p><strong>Phone:</strong> ${escapeBillingHtml(invoice.supplierContact || 'N/A')}</p>
+        <p><strong>Email:</strong> ${escapeBillingHtml(invoice.supplierEmail || 'N/A')}</p>
       </div>
     </div>
 
+    ${invoice.deliveryAddress ? `<div style="margin-bottom:12px;"><div class="section-title">DELIVERY ADDRESS</div><div style="font-size:11px;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere;">${escapeBillingHtml(invoice.deliveryAddress)}</div></div>` : ''}
     <table class="items-table">
       <thead>
         <tr>
@@ -536,9 +540,9 @@ exports.createGRN = async (req, res) => {
   try {
     const {
       purchaseOrderId,
-      poNumber,
-      supplierId,
-      supplierName,
+      supplierContactPerson,
+      supplierBillNumber,
+      deliveryAddress,
       supplierGST,
       supplierAddress,
       supplierContact,
@@ -572,34 +576,27 @@ exports.createGRN = async (req, res) => {
       });
     }
 
-    let finalSupplierName =
-      supplierName && supplierName.trim() !== '' && supplierName !== 'N/A'
-        ? supplierName.trim()
-        : '';
-    if (!finalSupplierName && po) {
-      finalSupplierName =
-        po.supplierName || po.supplier?.companyName || po.supplier?.name || '';
+    const linkedSupplier = po.supplierId || po.supplier;
+    const possibleSupId = mongoose.isValidObjectId(linkedSupplier) ? linkedSupplier : undefined;
+    const supplier = mongoose.isValidObjectId(possibleSupId)
+      ? await mongoose.connection.collection('suppliers').findOne({ _id: new mongoose.Types.ObjectId(possibleSupId) })
+      : null;
+    const finalSupplierName = po.supplierName || supplier?.companyName || (!possibleSupId && po.supplier) || 'Vendor / Supplier';
+    const billing = {
+      supplierGST: supplierGST ?? po.supplierGST ?? '',
+      supplierAddress: supplierAddress ?? po.supplierAddress ?? '',
+      supplierContact: supplierContact ?? po.supplierContact ?? '',
+      supplierEmail: supplierEmail ?? po.supplierEmail ?? '',
+      supplierContactPerson: supplierContactPerson ?? supplier?.contactPerson ?? '',
+      supplierBillNumber: supplierBillNumber ?? '',
+      deliveryAddress: deliveryAddress ?? ''
+    };
+    for (const [key, value] of Object.entries(billing)) {
+      if (typeof value !== 'string') fail('Supplier billing fields must be text.');
+      billing[key] = value.trim();
     }
-    const possibleSupId =
-      supplierId || po?.supplierId || po?.supplier?._id || po?.supplier;
-    if (!finalSupplierName && possibleSupId) {
-      try {
-        const supDoc = await mongoose.connection
-          .collection('suppliers')
-          .findOne({
-            _id: mongoose.isValidObjectId(possibleSupId)
-              ? new mongoose.Types.ObjectId(possibleSupId)
-              : possibleSupId
-          });
-        if (supDoc) {
-          finalSupplierName =
-            supDoc.companyName || supDoc.name || supDoc.supplierName || '';
-        }
-      } catch (err) {
-        console.error('Supplier DB Lookup Error:', err.message);
-      }
-    }
-    if (!finalSupplierName) finalSupplierName = 'Vendor / Supplier';
+    if (billing.deliveryAddress.length > 1000) fail('Delivery address must be 1000 characters or fewer.');
+    if (billing.supplierBillNumber.length > 100) fail('Supplier bill number must be 100 characters or fewer.');
 
     const poCurrency = currency || po.currency || 'INR';
     const effExchangeRate = Number(exchangeRate || po.exchangeRate || 1) || 1;
@@ -616,32 +613,24 @@ exports.createGRN = async (req, res) => {
         return res.status(200).json({
           success: true,
           data: previous,
+          consolidatedInvoice: await ConsolidatedInvoice.findById(previous.invoiceId || previous.consolidatedInvoiceId),
           message: 'Receipt already saved.'
         });
       }
     }
-    let existingGRN = await GoodsReceipt.findOne({
-      purchaseOrder: purchaseOrderId,
-      status: 'completed'
-    });
-    const receiptContext = existingGRN
-      ? {
-          ...plain(existingGRN),
-          receivedDate: receivedDate || existingGRN.receivedDate
-        }
-      : {
-          _id: new mongoose.Types.ObjectId(),
-          grnNumber: await generateGRNNumber(),
-          purchaseOrder: po._id,
-          poNumber: po.poNumber,
-          supplierName: finalSupplierName,
-          supplierId: possibleSupId,
-          receivedDate: receivedDate || new Date().toISOString().split('T')[0],
-          currency: poCurrency,
-          exchangeRate: effExchangeRate
-        };
+    const isFirstReceipt = !await GoodsReceipt.exists({ purchaseOrder: po._id, status: 'completed' });
+    const receiptContext = {
+      _id: new mongoose.Types.ObjectId(),
+      grnNumber: await generateGRNNumber(),
+      purchaseOrder: po._id,
+      poNumber: po.poNumber,
+      supplierName: finalSupplierName,
+      supplierId: possibleSupId,
+      receivedDate: receivedDate || new Date().toISOString().split('T')[0],
+      currency: poCurrency,
+      exchangeRate: effExchangeRate
+    };
     const lineReceived = new Map();
-    const isFirstReceipt = !existingGRN;
 
     let subtotal = 0;
     let itemsTax = 0;
@@ -778,124 +767,75 @@ exports.createGRN = async (req, res) => {
       };
     }
 
-    let grn;
-    let overpaymentCredit = 0;
+    // PO-level charges are applied once, on the first active receipt.
+    const grnNumber = receiptContext.grnNumber;
 
-    if (isFirstReceipt) {
-      const grnNumber = receiptContext.grnNumber;
+    const freightData = {
+      amount: Number(isFirstReceipt ? freight?.amount : 0) || 0,
+      taxRate: Number(isFirstReceipt ? freight?.taxRate : 0) || 0,
+      taxAmount: ((Number(isFirstReceipt ? freight?.amount : 0) || 0) * (Number(isFirstReceipt ? freight?.taxRate : 0) || 0)) / 100
+    };
+    const insuranceData = {
+      amount: Number(isFirstReceipt ? insurance?.amount : 0) || 0,
+      taxRate: Number(isFirstReceipt ? insurance?.taxRate : 0) || 0,
+      taxAmount: ((Number(isFirstReceipt ? insurance?.amount : 0) || 0) * (Number(isFirstReceipt ? insurance?.taxRate : 0) || 0)) / 100
+    };
+    const inventoryData = {
+      amount: Number(isFirstReceipt ? inventoryCharges?.amount : 0) || 0,
+      taxRate: Number(isFirstReceipt ? inventoryCharges?.taxRate : 0) || 0,
+      taxAmount:
+        ((Number(isFirstReceipt ? inventoryCharges?.amount : 0) || 0) * (Number(isFirstReceipt ? inventoryCharges?.taxRate : 0) || 0)) / 100
+    };
 
-      const freightData = {
-        amount: Number(freight?.amount) || 0,
-        taxRate: Number(freight?.taxRate) || 0,
-        taxAmount: ((Number(freight?.amount) || 0) * (Number(freight?.taxRate) || 0)) / 100
-      };
-      const insuranceData = {
-        amount: Number(insurance?.amount) || 0,
-        taxRate: Number(insurance?.taxRate) || 0,
-        taxAmount: ((Number(insurance?.amount) || 0) * (Number(insurance?.taxRate) || 0)) / 100
-      };
-      const inventoryData = {
-        amount: Number(inventoryCharges?.amount) || 0,
-        taxRate: Number(inventoryCharges?.taxRate) || 0,
-        taxAmount:
-          ((Number(inventoryCharges?.amount) || 0) * (Number(inventoryCharges?.taxRate) || 0)) / 100
-      };
+    const chargesSubtotal =
+      freightData.amount + insuranceData.amount + inventoryData.amount;
+    const chargesTax =
+      freightData.taxAmount + insuranceData.taxAmount + inventoryData.taxAmount;
 
-      const chargesSubtotal =
-        freightData.amount + insuranceData.amount + inventoryData.amount;
-      const chargesTax =
-        freightData.taxAmount + insuranceData.taxAmount + inventoryData.taxAmount;
+    const totalTax = itemsTax + chargesTax;
+    const exactTotal = subtotal + chargesSubtotal + totalTax;
+    const isInternational = poCurrency && poCurrency !== 'INR';
+    const grandTotal = isInternational
+      ? Number(exactTotal.toFixed(2))
+      : Math.round(exactTotal);
+    const roundOff = isInternational
+      ? 0
+      : Number((grandTotal - exactTotal).toFixed(2));
 
-      const totalTax = itemsTax + chargesTax;
-      const exactTotal = subtotal + chargesSubtotal + totalTax;
-      const isInternational = poCurrency && poCurrency !== 'INR';
-      const grandTotal = isInternational
-        ? Number(exactTotal.toFixed(2))
-        : Math.round(exactTotal);
-      const roundOff = isInternational
-        ? 0
-        : Number((grandTotal - exactTotal).toFixed(2));
+    const grn = new GoodsReceipt({
+      _id: receiptContext._id,
+      grnNumber,
+      purchaseOrder: purchaseOrderId,
+      poNumber: po.poNumber,
+      supplierId: possibleSupId,
+      supplierName: finalSupplierName,
+      ...billing,
+      receivedDate: receivedDate || new Date().toISOString().split('T')[0],
+      receivedBy: receivedBy || req.user?.name || '',
+      warehouse: warehouse || 'Main Warehouse',
+      items: processedItems,
+      notes: notes || '',
+      status: 'completed',
+      createdBy: req.user?.id || req.user?._id,
+      currency: poCurrency,
+      exchangeRate: effExchangeRate,
+      subtotal,
+      totalTax,
+      chargesSubtotal,
+      chargesTax,
+      roundOff,
+      grandTotal,
+      freight: freightData,
+      insurance: insuranceData,
+      inventoryCharges: inventoryData,
+      gstType: gstType || po.gstType || 'igst',
+      chargesApplied: isFirstReceipt,
+      paidAmount: payAmt,
+      payments: paymentEntry ? [paymentEntry] : [],
+      invoiceGenerated: false
+    });
 
-      grn = new GoodsReceipt({
-        _id: receiptContext._id,
-        grnNumber,
-        purchaseOrder: purchaseOrderId,
-        poNumber: poNumber || po.poNumber,
-        supplierId: possibleSupId,
-        supplierName: finalSupplierName,
-        supplierGST: supplierGST || po.supplierGST || '',
-        supplierAddress: supplierAddress || po.supplierAddress || '',
-        supplierContact: supplierContact || po.supplierContact || '',
-        supplierEmail: supplierEmail || po.supplierEmail || '',
-        receivedDate: receivedDate || new Date().toISOString().split('T')[0],
-        receivedBy: receivedBy || req.user?.name || '',
-        warehouse: warehouse || 'Main Warehouse',
-        items: processedItems,
-        notes: notes || '',
-        status: 'completed',
-        createdBy: req.user?.id || req.user?._id,
-        currency: poCurrency,
-        exchangeRate: effExchangeRate,
-        subtotal,
-        totalTax,
-        chargesSubtotal,
-        chargesTax,
-        roundOff,
-        grandTotal,
-        freight: freightData,
-        insurance: insuranceData,
-        inventoryCharges: inventoryData,
-        gstType: gstType || po.gstType || 'igst',
-        chargesApplied: true,
-        paidAmount: payAmt,
-        payments: paymentEntry ? [paymentEntry] : [],
-        invoiceGenerated: false
-      });
-
-      if (payAmt > grandTotal) overpaymentCredit = payAmt - grandTotal;
-    } else {
-      grn = existingGRN;
-      const mergedItems = [...(grn.items || [])];
-
-      mergedItems.push(...processedItems);
-
-      let newSubtotal = 0;
-      let newItemsTax = 0;
-      mergedItems.forEach((item) => {
-        newSubtotal += item.subtotal || 0;
-        newItemsTax += item.tax || 0;
-      });
-
-      const cSub = Number(grn.chargesSubtotal || 0);
-      const cTax = Number(grn.chargesTax || 0);
-      const newTotalTax = newItemsTax + cTax;
-
-      grn.items = mergedItems;
-      grn.subtotal = newSubtotal;
-      grn.totalTax = newTotalTax;
-
-      const exactTotal = newSubtotal + cSub + newTotalTax;
-      const curr = grn.currency || poCurrency;
-      const isInternational = curr && curr !== 'INR';
-      grn.grandTotal = isInternational
-        ? Number(exactTotal.toFixed(2))
-        : Math.round(exactTotal);
-      grn.roundOff = isInternational
-        ? 0
-        : Number((grn.grandTotal - exactTotal).toFixed(2));
-
-      if (paymentEntry) {
-        if (!Array.isArray(grn.payments)) grn.payments = [];
-        grn.payments.push(paymentEntry);
-        grn.paidAmount = (grn.paidAmount || 0) + payAmt;
-      }
-
-      if (grn.paidAmount > grn.grandTotal) {
-        overpaymentCredit = grn.paidAmount - grn.grandTotal;
-      }
-      grn.receivedDate = receivedDate || grn.receivedDate;
-      grn.notes = notes ? `${grn.notes ? grn.notes + ' | ' : ''}${notes}` : grn.notes;
-    }
+    const overpaymentCredit = Math.max(0, payAmt - grandTotal);
 
     if (requestId) grn.receiptRequestIds.push(requestId);
     await grn.save();
@@ -918,97 +858,59 @@ exports.createGRN = async (req, res) => {
     }
     await po.save();
 
-    // Consolidated Purchase Invoice (PI)
-    let existingInvoice = await ConsolidatedInvoice.findOne({
-      purchaseOrder: purchaseOrderId
-    });
-
-    if (!existingInvoice) {
-      const invoiceNumber = await generateConsolidatedInvoiceNumber();
-      existingInvoice = new ConsolidatedInvoice({
-        invoiceNumber,
-        grnIds: [grn._id],
-        poNumber: poNumber || po.poNumber,
-        purchaseOrder: purchaseOrderId,
-        supplierId: possibleSupId,
-        supplierName: finalSupplierName,
-        supplierGST: supplierGST || po.supplierGST || '',
-        supplierAddress: supplierAddress || po.supplierAddress || '',
-        supplierContact: supplierContact || po.supplierContact || '',
-        supplierEmail: supplierEmail || po.supplierEmail || '',
-        invoiceDate: receivedDate || new Date().toISOString().split('T')[0],
-        dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-          .toISOString()
-          .split('T')[0],
-        items: [...grn.items],
-        subtotal: grn.subtotal,
-        totalTax: grn.totalTax,
-        chargesSubtotal: grn.chargesSubtotal,
-        chargesTax: grn.chargesTax,
-        roundOff: grn.roundOff,
-        grandTotal: grn.grandTotal,
-        freight: grn.freight,
-        insurance: grn.insurance,
-        inventoryCharges: grn.inventoryCharges,
-        gstType: gstType || po.gstType || 'igst',
-        currency: poCurrency,
-        exchangeRate: effExchangeRate,
-        paidAmount: grn.paidAmount || 0,
-        payments: grn.payments || [],
-        remainingAmount: Math.max(0, grn.grandTotal - (grn.paidAmount || 0)),
-        paymentStatus:
-          (grn.paidAmount || 0) >= grn.grandTotal
-            ? 'paid'
-            : grn.paidAmount > 0
-            ? 'partial'
-            : 'pending',
-        status: (grn.paidAmount || 0) >= grn.grandTotal ? 'paid' : 'generated',
-        notes: notes || '',
-        createdBy: req.user?.id || req.user?._id,
-        receiptCount: 1
-      });
-      settleInvoice(existingInvoice);
-      await existingInvoice.save();
-    } else {
-      existingInvoice.items = grn.items;
-      existingInvoice.subtotal = grn.subtotal;
-      existingInvoice.totalTax = grn.totalTax;
-      existingInvoice.chargesSubtotal = grn.chargesSubtotal;
-      existingInvoice.chargesTax = grn.chargesTax;
-      existingInvoice.roundOff = grn.roundOff;
-      existingInvoice.grandTotal = grn.grandTotal;
-      existingInvoice.freight = grn.freight;
-      existingInvoice.insurance = grn.insurance;
-      existingInvoice.inventoryCharges = grn.inventoryCharges;
-      existingInvoice.paidAmount = grn.paidAmount || 0;
-      existingInvoice.remainingAmount = Math.max(
-        0,
-        grn.grandTotal - (grn.paidAmount || 0)
-      );
-      existingInvoice.paymentStatus =
+    const invoiceNumber = await generateConsolidatedInvoiceNumber();
+    const invoice = new ConsolidatedInvoice({
+      invoiceNumber,
+      grnIds: [grn._id],
+      poNumber: po.poNumber,
+      purchaseOrder: purchaseOrderId,
+      supplierId: possibleSupId,
+      supplierName: finalSupplierName,
+      ...billing,
+      invoiceDate: receivedDate || new Date().toISOString().split('T')[0],
+      dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .split('T')[0],
+      items: [...grn.items],
+      subtotal: grn.subtotal,
+      totalTax: grn.totalTax,
+      chargesSubtotal: grn.chargesSubtotal,
+      chargesTax: grn.chargesTax,
+      roundOff: grn.roundOff,
+      grandTotal: grn.grandTotal,
+      freight: grn.freight,
+      insurance: grn.insurance,
+      inventoryCharges: grn.inventoryCharges,
+      gstType: gstType || po.gstType || 'igst',
+      currency: poCurrency,
+      exchangeRate: effExchangeRate,
+      paidAmount: grn.paidAmount || 0,
+      payments: grn.payments || [],
+      remainingAmount: Math.max(0, grn.grandTotal - (grn.paidAmount || 0)),
+      paymentStatus:
         (grn.paidAmount || 0) >= grn.grandTotal
           ? 'paid'
           : grn.paidAmount > 0
           ? 'partial'
-          : 'pending';
-      existingInvoice.status =
-        (grn.paidAmount || 0) >= grn.grandTotal ? 'paid' : 'generated';
-      existingInvoice.payments = grn.payments || [];
-      existingInvoice.receiptCount = (existingInvoice.receiptCount || 0) + 1;
-      settleInvoice(existingInvoice);
-      await existingInvoice.save();
-    }
+          : 'pending',
+      status: (grn.paidAmount || 0) >= grn.grandTotal ? 'paid' : 'generated',
+      notes: notes || '',
+      createdBy: req.user?.id || req.user?._id,
+      receiptCount: 1
+    });
+    settleInvoice(invoice);
+    await invoice.save();
 
-    grn.consolidatedInvoiceId = existingInvoice._id;
+    grn.consolidatedInvoiceId = invoice._id;
     grn.invoiceGenerated = true;
-    grn.invoiceId = existingInvoice._id;
+    grn.invoiceId = invoice._id;
     await grn.save();
 
     res.status(201).json({
       success: true,
       data: grn,
-      consolidatedInvoice: existingInvoice,
-      message: `GRN ${grn.grnNumber} saved successfully.`
+      consolidatedInvoice: invoice,
+      message: `GRN ${grn.grnNumber} saved. Purchase invoice ${invoice.invoiceNumber} created.`
     });
   } catch (error) {
     console.error('❌ Create GRN error:', error);
@@ -1069,7 +971,7 @@ exports.updateGRN = async (req, res) => {
       inv = await ConsolidatedInvoice.findById(grn.consolidatedInvoiceId);
     }
     if (!inv && grn.purchaseOrder) {
-      inv = await ConsolidatedInvoice.findOne({ purchaseOrder: grn.purchaseOrder });
+      inv = await ConsolidatedInvoice.findOne({ grnIds: grn._id });
     }
 
     if (inv) {
@@ -1127,6 +1029,10 @@ exports.updateConsolidatedInvoice = async (req, res) => {
       supplierGST,
       supplierContact,
       supplierAddress,
+      supplierContactPerson,
+      supplierEmail,
+      supplierBillNumber,
+      deliveryAddress,
       items,
       freight,
       insurance,
@@ -1154,12 +1060,16 @@ exports.updateConsolidatedInvoice = async (req, res) => {
     if (notes !== undefined) invoice.notes = notes;
     if (invoiceDate !== undefined) invoice.invoiceDate = invoiceDate;
     if (paymentTerms !== undefined) invoice.paymentTerms = paymentTerms;
-    if (supplierGST !== undefined) invoice.supplierGST = supplierGST;
-    if (supplierContact !== undefined) invoice.supplierContact = supplierContact;
-    if (supplierAddress !== undefined) invoice.supplierAddress = supplierAddress;
+    for (const [key, value] of Object.entries({ supplierGST, supplierContact, supplierAddress, supplierContactPerson, supplierEmail, supplierBillNumber, deliveryAddress })) {
+      if (value === undefined) continue;
+      if (typeof value !== 'string') fail('Supplier billing fields must be text.');
+      if (key === 'deliveryAddress' && value.trim().length > 1000) fail('Delivery address must be 1000 characters or fewer.');
+      if (key === 'supplierBillNumber' && value.trim().length > 100) fail('Supplier bill number must be 100 characters or fewer.');
+      invoice[key] = value.trim();
+    }
     if (gstType !== undefined) invoice.gstType = gstType;
 
-    // Resilient GRN lookup (via grnIds, consolidatedInvoiceId, invoiceId, or purchaseOrder)
+    // Resilient GRN lookup (via grnIds, consolidatedInvoiceId, invoiceId,)
     let grn = null;
     if (invoice.grnIds && invoice.grnIds.length > 0) {
       grn = await GoodsReceipt.findOne({ _id: { $in: invoice.grnIds }, status: 'completed' });
@@ -1167,12 +1077,6 @@ exports.updateConsolidatedInvoice = async (req, res) => {
     if (!grn) {
       grn = await GoodsReceipt.findOne({
         $or: [{ consolidatedInvoiceId: invoice._id }, { invoiceId: invoice._id }],
-        status: 'completed'
-      });
-    }
-    if (!grn && invoice.purchaseOrder) {
-      grn = await GoodsReceipt.findOne({
-        purchaseOrder: invoice.purchaseOrder,
         status: 'completed'
       });
     }
@@ -1397,7 +1301,7 @@ exports.addPayment = async (req, res) => {
           invoice = await ConsolidatedInvoice.findById(grn.consolidatedInvoiceId);
         }
         if (!invoice) {
-          invoice = await ConsolidatedInvoice.findOne({ purchaseOrder: grn.purchaseOrder });
+          invoice = await ConsolidatedInvoice.findOne({ grnIds: grn._id });
         }
       } else {
         invoice = await ConsolidatedInvoice.findById(id);

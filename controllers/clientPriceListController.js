@@ -89,7 +89,7 @@ exports.upsertClientPriceList = async (req, res) => {
 
       const defaultQty = Math.max(1, parseInt(raw.defaultQty) || 1);
       const unit = (raw.unit || product.unit || 'Pcs').trim();
-      const taxRate = raw.taxRate !== undefined ? parseFloat(raw.taxRate) : (product.pricing?.taxRate || 5);
+      const taxRate = raw.taxRate !== undefined ? parseFloat(raw.taxRate) : (product.pricing?.taxRate ?? 5);
       const batchNo = ''; // Pricing does not allocate or create inventory batches.
       const isBatch = (product.productType || 'batch') !== 'non-batch';
 

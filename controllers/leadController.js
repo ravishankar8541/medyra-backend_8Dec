@@ -1,3 +1,4 @@
+const { productKey, remainingQuantities, validateQuantities } = require('../utils/proformaInvoiceQuantities');
 const { can } = require('../utils/accessPolicy');
 const mongoose = require('mongoose');
 const Product = require('../models/Product');
@@ -739,6 +740,11 @@ exports.convertProformaToInvoice = async (req, res) => {
       items: customItems = []
     } = req.body;
 
+    const billNumber = req.body.billNumber ?? '';
+    if (typeof billNumber !== 'string' || billNumber.trim().length > 100) {
+      return res.status(400).json({ success: false, message: 'Bill number must be text with 100 characters or fewer.' });
+    }
+
     let proforma = null;
     let proformaIndex = -1;
 
@@ -754,20 +760,6 @@ exports.convertProformaToInvoice = async (req, res) => {
       }
     }
 
-    if (!proforma) {
-      for (let i = 0; i < (lead.proformas || []).length; i++) {
-        if (!lead.proformas[i].convertedToInvoice && lead.proformas[i].isLatest !== false) {
-          proformaIndex = i;
-          proforma = lead.proformas[i];
-          break;
-        }
-      }
-      if (!proforma && lead.proforma && !lead.proforma.convertedToInvoice) {
-        proforma = lead.proforma;
-        proformaIndex = -2;
-      }
-    }
-
     if (!proforma || !proforma.number) {
       return res.status(400).json({
         success: false,
@@ -775,23 +767,46 @@ exports.convertProformaToInvoice = async (req, res) => {
       });
     }
 
-    if (proforma.convertedToInvoice) {
-      return res.status(409).json({
-        success: false,
-        message: `⚠️ Proforma ${proforma.number} is already converted to invoice ${proforma.invoiceNumber}`
-      });
+    if (!Array.isArray(customItems) || !customItems.length) {
+      return res.status(400).json({ success: false, message: 'Select the products and quantities to invoice.' });
     }
-
-    const sourceItems = (customItems && customItems.length > 0) ? customItems : (proforma.items || []);
+    const previousInvoices = await Invoice.find({ leadId: lead._id, proformaNumber }).select('items incentive profit').lean();
+    const sourceItems = customItems.map(item => item && { ...item });
+    let remaining;
+    try {
+      remaining = validateQuantities(sourceItems, remainingQuantities(proforma, previousInvoices));
+    } catch (error) {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+    const fullyInvoiced = [...remaining].every(([key, qty]) => key.startsWith('charge:') || qty <= 0);
     if (sourceItems.some(item => item.rate == null || String(item.rate).trim() === '' || !Number.isFinite(Number(item.rate)) || Number(item.rate) < 0)) {
       return res.status(400).json({ success: false, message: 'Enter a valid non-negative rate for every invoice line.' });
     }
     const invoiceTaxType = req.body.taxType ?? proforma.taxType ?? 'cgst_sgst';
+    const invoicePlaceOfSupply = proforma.placeOfSupply || (lead.state ? `${lead.state} (${lead.stateCode || '00'})` : '');
+    const proformaItems = proforma.items || [];
+    for (const item of sourceItems) {
+      if (item.taxRate != null && item.taxRate !== '') continue;
+      if (item.freight) {
+        item.taxRate = item.description === 'Insurance Charges' ? proforma.insuranceTaxRate || 0 : proforma.freightTaxRate || 0;
+        continue;
+      }
+      const original = proformaItems[item.proformaLineKey];
+      if (original && productKey(original) === productKey(item)) {
+        item.taxRate = original.taxRate || 0;
+        continue;
+      }
+      const rates = new Set(proformaItems.filter(row => productKey(row) === productKey(item)).map(row => row.taxRate || 0));
+      if (rates.size !== 1) {
+        return res.status(400).json({ success: false, message: 'Select the original proforma line to copy its GST rate.' });
+      }
+      item.taxRate = rates.values().next().value;
+    }
     const { supplyState } = require('../utils/supplyState');
-    const destinationState = supplyState(req.body.placeOfSupply || proforma.placeOfSupply);
+    const destinationState = supplyState(proforma.placeOfSupply);
     const supplierState = process.env.COMPANY_STATE_CODE || '07';
     if ((proforma.type || 'domestic') === 'domestic' && destinationState && invoiceTaxType !== (destinationState === supplierState ? 'cgst_sgst' : 'igst')) {
-      return res.status(400).json({ success: false, message: `GST structure does not match Place of Supply. Select ${destinationState === supplierState ? 'CGST + SGST' : 'IGST'} for this invoice.` });
+      return res.status(400).json({ success: false, message: `GST structure does not match Place of Supply. Select ${destinationState === supplierState ? 'CGST + SGST' : 'IGST'} in Invoice GST.` });
     }
     if (!['cgst_sgst', 'igst'].includes(invoiceTaxType)) {
       return res.status(400).json({ success: false, message: 'Select CGST + SGST or IGST.' });
@@ -912,27 +927,51 @@ exports.convertProformaToInvoice = async (req, res) => {
 
     const overallProfitPercentage = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
 
+    const customer = {
+      name: lead.name,
+      phone: lead.phone,
+      email: lead.email || '',
+      address: lead.address || 'N/A',
+      country: lead.country || 'India',
+      gst: lead.gst || '',
+      drugLicense: lead.drugLicense || '',
+      state: lead.state || '',
+      stateCode: lead.stateCode || ''
+    };
+    const customerEdits = req.body.customer || {};
+    for (const field of ['name', 'phone', 'email', 'address', 'gst', 'drugLicense']) {
+      if (customerEdits[field] === undefined) continue;
+      if (typeof customerEdits[field] !== 'string') {
+        return res.status(400).json({ success: false, message: 'Client details must be text.' });
+      }
+      customer[field] = customerEdits[field].trim();
+    }
+    if (!customer.name) return res.status(400).json({ success: false, message: 'Enter the client name.' });
+    customer.address ||= 'N/A';
+
+    let seller;
+    if (req.body.seller !== undefined) {
+      const { name, address } = req.body.seller || {};
+      if (typeof name !== 'string' || !name.trim() || name.trim().length > 200 ||
+          typeof address !== 'string' || !address.trim() || address.trim().length > 1000) {
+        return res.status(400).json({ success: false, message: 'Enter a valid company name and address.' });
+      }
+      seller = { name: name.trim(), address: address.trim() };
+    }
+
     const invoiceData = {
+      seller,
       invoiceNumber,
+      billNumber: billNumber.trim(),
       taxType: invoiceTaxType,
       type: proforma.type || 'domestic',
       date: new Date().toISOString().split('T')[0],
       dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      placeOfSupply: req.body.placeOfSupply || proforma.placeOfSupply || '',
+      placeOfSupply: invoicePlaceOfSupply,
       paymentTerms: proforma.paymentTerms || '100% Advance',
       currency: finalCurrency,
       exchangeRate: exchangeRateVal,
-      customer: {
-        name: lead.name,
-        phone: lead.phone,
-        email: lead.email || '',
-        address: lead.address || 'N/A',
-        country: lead.country || 'India',
-        gst: lead.gst || '',
-        drugLicense: lead.drugLicense || '',
-        state: lead.state || '',
-        stateCode: lead.stateCode || ''
-      },
+      customer,
       items: invoiceItems,
       subtotal: Math.round(subtotal * 100) / 100,
       tax: Math.round(tax * 100) / 100,
@@ -980,44 +1019,21 @@ exports.convertProformaToInvoice = async (req, res) => {
     await invoice.save();
 
     lead._skipAutoCalculate = true;
-    if (proformaIndex >= 0) {
-      lead.proformas[proformaIndex].incentive = totalIncentive;
-      lead.proformas[proformaIndex].profit = totalProfit;
-      lead.proformas[proformaIndex].convertedToInvoice = true;
-      lead.proformas[proformaIndex].invoiceNumber = invoiceNumber;
-      lead.proformas[proformaIndex].conversionDate = new Date();
-    } else if (proformaIndex === -2) {
-      lead.proforma.incentive = totalIncentive;
-      lead.proforma.profit = totalProfit;
-      lead.proforma.convertedToInvoice = true;
-      lead.proforma.invoiceNumber = invoiceNumber;
-      lead.proforma.conversionDate = new Date();
+    proforma.incentive = previousInvoices.reduce((sum, inv) => sum + (inv.incentive || 0), totalIncentive);
+    proforma.profit = previousInvoices.reduce((sum, inv) => sum + (inv.profit || 0), totalProfit);
+    proforma.convertedToInvoice = fullyInvoiced;
+    proforma.invoiceNumber = invoiceNumber;
+    proforma.conversionDate = new Date();
+    if (lead.proforma?.number === proforma.number && proformaIndex >= 0) {
+      lead.proforma = proforma.toObject();
     }
 
-    let totalLeadIncentive = 0;
-    let totalLeadProfit = 0;
-    let totalLeadValue = 0;
+    const linkedInvoices = await Invoice.find({ leadId: lead._id }).select('incentive profit totalValue').lean();
+    lead.totalIncentive = lead.incentive = linkedInvoices.reduce((sum, inv) => sum + (inv.incentive || 0), 0);
+    lead.totalProfit = lead.profit = linkedInvoices.reduce((sum, inv) => sum + (inv.profit || 0), 0);
+    lead.totalValue = lead.value = linkedInvoices.reduce((sum, inv) => sum + (inv.totalValue || 0), 0);
 
-    (lead.proformas || []).forEach(p => {
-      if (p.convertedToInvoice) {
-        totalLeadIncentive += p.incentive || 0;
-        totalLeadProfit += p.profit || 0;
-        totalLeadValue += p.total || 0;
-      }
-    });
-
-    if (totalLeadIncentive === 0) totalLeadIncentive = totalIncentive;
-    if (totalLeadProfit === 0) totalLeadProfit = totalProfit;
-    if (totalLeadValue === 0) totalLeadValue = totalValue;
-
-    lead.totalIncentive = totalLeadIncentive;
-    lead.totalProfit = totalLeadProfit;
-    lead.totalValue = totalLeadValue;
-    lead.incentive = totalLeadIncentive;
-    lead.profit = totalLeadProfit;
-    lead.value = totalLeadValue;
-
-    lead.status = 'converted';
+    if (fullyInvoiced) lead.status = 'converted';
     lead.conversionDate = new Date();
     lead.markModified('proformas');
     lead.markModified('proforma');
@@ -1074,7 +1090,7 @@ exports.deleteProforma = async (req, res) => {
     );
     const isConvertedInSingle = lead.proforma && lead.proforma.number === proformaNumber && lead.proforma.convertedToInvoice;
 
-    if (isConvertedInArray || isConvertedInSingle) {
+    if (isConvertedInArray || isConvertedInSingle || await Invoice.exists({ leadId: id, proformaNumber })) {
       return res.status(400).json({
         success: false,
         message: `⚠️ Cannot delete proforma ${proformaNumber} as it has been converted to an invoice.`
@@ -1185,7 +1201,7 @@ exports.createProformaRevision = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Proforma not found' });
     }
 
-    if (current.convertedToInvoice) {
+    if (current.convertedToInvoice || await Invoice.exists({ leadId: lead._id, proformaNumber })) {
       return res.status(400).json({
         success: false,
         message: 'Cannot revise a proforma that is already converted to invoice'
@@ -1416,10 +1432,42 @@ exports.getLeads = async (req, res) => {
       .limit(parseInt(limit));
 
     const total = await Lead.countDocuments(query);
+    let data = leads;
+    if (req.query.gstDefaults === 'true') {
+      const { supplyState } = require('../utils/supplyState');
+      const supplierState = process.env.COMPANY_STATE_CODE || '07';
+      data = leads.map(lead => {
+        const state = supplyState(lead.state) || supplyState(lead.stateCode);
+        return { ...lead.toObject(), defaultGstType: state && state !== supplierState ? 'igst' : 'cgst_sgst' };
+      });
+    }
+    if (req.query.invoiceAvailability === 'true') {
+      const invoices = await Invoice.find({ leadId: { $in: leads.map(lead => lead._id) }, proformaNumber: { $ne: '' } })
+        .select('leadId proformaNumber items').lean();
+      const invoicesByLead = new Map();
+      for (const invoice of invoices) {
+        const key = String(invoice.leadId);
+        if (!invoicesByLead.has(key)) invoicesByLead.set(key, []);
+        invoicesByLead.get(key).push(invoice);
+      }
+      data = leads.map(lead => {
+        const result = lead.toObject();
+        const linked = invoicesByLead.get(String(lead._id)) || [];
+        for (const pf of [...(result.proformas || []), result.proforma].filter(Boolean)) {
+          const matches = linked.filter(inv => inv.proformaNumber === pf.number);
+          const remaining = remainingQuantities(pf, matches);
+          pf.remainingQuantities = Object.fromEntries(remaining);
+          pf.hasLinkedInvoices = matches.length > 0;
+          pf.convertedToInvoice = ![...remaining].some(([key, qty]) => key && !key.startsWith('charge:') && qty > 0);
+        }
+        return result;
+      });
+    }
+
 
     res.json({
       success: true,
-      data: leads,
+      data,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),

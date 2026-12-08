@@ -95,6 +95,7 @@ const InvoiceSchema = new mongoose.Schema({
     required: true,
     unique: true
   },
+  billNumber: { type: String, trim: true, maxlength: 100, default: '' },
   proformaNumber: {
     type: String,
     default: ''
@@ -130,6 +131,10 @@ const InvoiceSchema = new mongoose.Schema({
   exchangeRate: {
     type: Number,
     default: 1
+  },
+  seller: {
+    name: { type: String, trim: true, maxlength: 200 },
+    address: { type: String, trim: true, maxlength: 1000 }
   },
   customer: {
     name: { type: String, required: true },

@@ -36,8 +36,7 @@ async function getSource(invoiceId) {
     $or: [
       { consolidatedInvoiceId: invoice._id },
       { invoiceId: invoice._id },
-      { _id: { $in: invoice.grnIds || [] } },
-      { purchaseOrder: invoice.purchaseOrder }
+      { _id: { $in: [...(invoice.grnIds || []), invoice.grnId].filter(Boolean) } }
     ],
     status: 'completed'
   });
@@ -52,28 +51,24 @@ async function getSource(invoiceId) {
   }
 
   const items = [];
+  const linkedRows = grns.flatMap(grn => grn.items.map(item => ({ grn, item })));
   for (const row of invoice.items) {
-    const grn = grns.find((g) =>
-      g.items.some(
-        (i) =>
-          idOf(i._id) === idOf(row._id) ||
-          idOf(i.purchaseOrderItemId) === idOf(row.purchaseOrderItemId) ||
-          idOf(i.productId) === idOf(row.productId)
-      )
+    const exact = linkedRows.find(({ item }) => idOf(item._id) === idOf(row._id));
+    const candidates = exact ? [] : linkedRows.filter(({ item }) =>
+      idOf(item.productId) === idOf(row.productId) &&
+      (row.stockBatchId
+        ? idOf(item.stockBatchId) === idOf(row.stockBatchId)
+        : item.batchNumber === row.batchNumber &&
+          (!row.purchaseOrderItemId || idOf(item.purchaseOrderItemId) === idOf(row.purchaseOrderItemId)))
     );
-
-    const source =
-      grn?.items.id(row._id) ||
-      grn?.items.find(
-        (i) =>
-          idOf(i.purchaseOrderItemId) === idOf(row.purchaseOrderItemId) ||
-          idOf(i.productId) === idOf(row.productId)
-      );
+    const matched = exact || (candidates.length === 1 ? candidates[0] : null);
+    const grn = matched?.grn;
+    const source = matched?.item;
 
     const product = await Product.findById(row.productId);
     const lot = source?.stockBatchId && product?.batches.id(source.stockBatchId);
     const nonBatch = product?.productType === 'non-batch';
-    const received = Number(source?.acceptedQty ?? row.acceptedQty ?? row.quantity ?? 0);
+    const received = Number(source?.acceptedQty ?? row.acceptedQty ?? row.receivedQty ?? row.quantity ?? 0);
     const returnedQty = returned.get(idOf(row._id)) || returned.get(idOf(row.productId)) || 0;
 
     const availableStock = !product
@@ -98,6 +93,8 @@ async function getSource(invoiceId) {
       returnableQty: Math.max(0, qtyRound(Math.min(received - returnedQty, availableStock))),
       unavailableReason: !product
         ? 'Product missing from database'
+        : !nonBatch && !source
+        ? 'Could not identify the original receipt batch'
         : availableStock <= 0
         ? 'Zero stock available in inventory'
         : ''
@@ -148,10 +145,10 @@ async function moveStock(row, direction, doc, actor) {
 
   if (product.productType !== 'non-batch') {
     let lot = product.batches.id(row.stockBatchId);
-    if (!lot && row.batchNumber && row.batchNumber !== 'N/A') {
-      lot = product.batches.find(
-        (b) => String(b.batchNumber).trim() === String(row.batchNumber).trim()
-      );
+    if (!lot && !row.stockBatchId && row.batchNumber && row.batchNumber !== 'N/A') {
+      const candidates = product.batches.filter(b => String(b.batchNumber).trim() === String(row.batchNumber).trim());
+      if (candidates.length > 1) fail(`Cannot identify the original stock lot for ${row.productName}.`);
+      lot = candidates[0];
     }
 
     if (direction < 0) {
@@ -300,7 +297,7 @@ const create = async (req, res) => {
     const matchedRow = rows.find((r) => idOf(r.invoiceItemId) === idOf(source.invoiceItemId));
     return (
       Number(source.returnedQty) + Number(matchedRow?.quantity || 0) >=
-      Number(source.acceptedQty)
+      Number(source.receivedQty)
     );
   });
 
@@ -386,22 +383,31 @@ exports.updatePurchaseReturn = transaction(async (req, res) => {
 
   const invoice = await ConsolidatedInvoice.findById(doc.invoice);
   if (!invoice) fail('Linked purchase invoice not found.');
+  if (returnDate && returnDate < String(invoice.invoiceDate).slice(0, 10)) fail('Return date cannot be before invoice date.');
 
   if (Array.isArray(items) && items.length > 0) {
     const { items: sourceItems } = await getSource(invoice._id);
+    const originalQuantities = new Map(doc.items.map(row => [idOf(row.invoiceItemId), Number(row.quantity)]));
 
+    const seen = new Set();
     for (const upd of items) {
-      const existingRow = doc.items.find(
-        (i) =>
-          idOf(i.invoiceItemId) === idOf(upd.invoiceItemId) ||
-          idOf(i.product) === idOf(upd.productId || upd.product)
-      );
-      if (!existingRow) continue;
+      const candidates = doc.items.filter(row => upd.invoiceItemId
+        ? idOf(row.invoiceItemId) === idOf(upd.invoiceItemId)
+        : idOf(row.product) === idOf(upd.productId || upd.product));
+      if (candidates.length !== 1 || seen.has(idOf(candidates[0]._id))) {
+        fail('Select each exact return line once.');
+      }
+      const [existingRow] = candidates;
+      seen.add(idOf(existingRow._id));
 
       const oldQty = Number(existingRow.quantity);
       const newQty = Number(upd.quantity);
       if (!Number.isFinite(newQty) || newQty <= 0) {
         fail(`Enter a valid quantity for ${existingRow.productName}.`);
+      }
+
+      if (newQty < Number(existingRow.replacedQty || 0)) {
+        fail(`Return quantity cannot be less than the replacement quantity for ${existingRow.productName}.`);
       }
 
       const delta = newQty - oldQty;
@@ -439,8 +445,23 @@ exports.updatePurchaseReturn = transaction(async (req, res) => {
 
     doc.subtotal = money(doc.items.reduce((s, r) => s + r.total, 0));
     doc.totalTax = money(doc.items.reduce((s, r) => s + (r.totalWithTax - r.total), 0));
-    doc.total = money(doc.subtotal + doc.totalTax);
+    const otherCredit = money(Number(invoice.returnCredit || 0) - Number(doc.total || 0));
+    const fullyReturned = sourceItems.every(source => {
+      const row = doc.items.find(item => idOf(item.invoiceItemId) === idOf(source.invoiceItemId));
+      const original = (originalQuantities.get(idOf(source.invoiceItemId)) || 0);
+      return source.returnedQty - original + Number(row?.quantity || 0) >= source.receivedQty;
+    });
+    const credit = fullyReturned
+      ? invoice.grandTotal - Number(invoice.chargesSubtotal || 0) - Number(invoice.chargesTax || 0) - otherCredit
+      : doc.subtotal + doc.totalTax;
+    doc.total = money(Math.max(0, Math.min(credit, invoice.grandTotal - otherCredit)));
     doc.roundOff = money(doc.total - doc.subtotal - doc.totalTax);
+    doc.igst = doc.gstType === 'igst' ? doc.totalTax : 0;
+    doc.cgst = doc.gstType === 'cgst_sgst' ? money(doc.totalTax / 2) : 0;
+    doc.sgst = doc.gstType === 'cgst_sgst' ? money(doc.totalTax - doc.cgst) : 0;
+    const replaced = doc.items.reduce((sum, row) => sum + Number(row.replacedQty || 0), 0);
+    doc.replacementStatus = replaced <= 0 ? 'pending'
+      : doc.items.every(row => Number(row.replacedQty || 0) >= row.quantity) ? 'received' : 'partial';
     doc.markModified('items');
   }
 

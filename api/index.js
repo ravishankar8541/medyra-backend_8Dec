@@ -49,6 +49,7 @@ const app = express();
 
 app.use(cors({
   origin: [
+    'https://medyra-frontend-8-dec.vercel.app',
     'https://medyra-frontend-7-dec.vercel.app',
     'https://frontend-medyra.vercel.app',
     'https://medyra-frontend-pi.vercel.app',
